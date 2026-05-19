@@ -1,0 +1,943 @@
+-- // Project Delta Silent Aim + ESP + Tracers + UI + Extras
+-- // Services
+local runService = game:GetService("RunService")
+local userInputService = game:GetService("UserInputService")
+local httpService = game:GetService("HttpService")
+local replicatedStorage = game:GetService("ReplicatedStorage")
+local players = game:GetService("Players")
+local lighting = game:GetService("Lighting")
+
+-- // --- ЗВУКИ ПРИ ИНЖЕКТЕ --- //
+task.spawn(function()
+    pcall(function()
+        local s1 = Instance.new("Sound")
+        s1.SoundId = "rbxassetid://140419294351439"
+        s1.Volume = 3
+        s1.Parent = workspace
+        s1:Play()
+        task.wait(0.2)
+        local s2 = Instance.new("Sound")
+        s2.SoundId = "rbxassetid://128204760018032"
+        s2.Volume = 3
+        s2.Parent = workspace
+        s2:Play()
+        task.wait(5)
+        s1:Destroy()
+        s2:Destroy()
+    end)
+end)
+
+-- // Variables
+local localPlayer = players.LocalPlayer
+local camera = workspace.CurrentCamera
+local aiZones = workspace:FindFirstChild("AiZones")
+local success, bullet = pcall(require, replicatedStorage:FindFirstChild("Modules") and replicatedStorage.Modules:FindFirstChild("FPS") and replicatedStorage.Modules.FPS.Bullet or nil)
+
+if not hookfunction then 
+    warn("Executor Doesn't Have hookfunction.")
+end
+
+if not Drawing then 
+    return localPlayer:Kick("Executor Doesn't Have Drawing API.")
+end
+
+-- // Settings Table
+local silentAim = {
+    Enabled = true,
+    WallCheck = true,
+    HitPart = "Head",
+    Prediction = true,
+    TeamCheck = true,
+    Whitelist = {}, 
+    Fov = {
+        Visible = true,
+        Radius = 300
+    },
+    Tracers = true,
+    GunMods = {
+        NoRecoil = false,
+        NoSpread = false
+    },
+    ESP = {
+        Enabled = true,
+        Box = true,
+        Name = true,
+        Health = true,
+        Weapon = true,
+        Distance = true, 
+        Snaplines = true,
+        Fill = false,
+        FillWallCheck = false,
+        VisBar = true,
+        VisBarThickness = 8 -- утолщено по запросу
+    },
+    Radar = {
+        Enabled = false,
+        Radius = 75,
+        MaxDist = 300,
+        Position = Vector2.new(120, 120)
+    },
+    Misc = {
+        Music = false,
+        MusicVolume = 0.5,
+        AlwaysDay = false,
+        NoFog = false,
+        CustomSkybox = false,
+        ThirdPerson = false,
+        Spinbot = false,
+        CenterWatermark = true,
+        Demka = false
+    }
+}
+
+-- // Music Setup
+local bgm = Instance.new("Sound")
+bgm.SoundId = "rbxassetid://90289127130880"
+bgm.Looped = true
+bgm.Volume = silentAim.Misc.MusicVolume
+bgm.Parent = game:GetService("CoreGui")
+
+-- // Skybox Setup
+local customSky = Instance.new("Sky")
+customSky.SkyboxBk = "rbxassetid://75659345073534"
+customSky.SkyboxDn = "rbxassetid://75659345073534"
+customSky.SkyboxFt = "rbxassetid://75659345073534"
+customSky.SkyboxLf = "rbxassetid://75659345073534"
+customSky.SkyboxRt = "rbxassetid://75659345073534"
+customSky.SkyboxUp = "rbxassetid://75659345073534"
+customSky.Name = "CustomHackSky"
+
+-- // Utility Functions
+local function isAlive(player)
+    if player and player.Character and player.Character:FindFirstChild("HumanoidRootPart") and player.Character:FindFirstChild("Humanoid") and player.Character.Humanoid.Health > 0 then 
+        return true
+    end
+    return false
+end
+
+local function isVisible(origin, target, ...)
+    local ignore = { camera, ... }
+    if isAlive(localPlayer) then 
+        ignore[#ignore + 1] = localPlayer.Character
+    end
+    local hit = workspace:FindPartOnRayWithIgnoreList(Ray.new(origin, target.Position - origin), ignore, false, true)
+    if hit and hit:IsDescendantOf(target.Parent) then 
+        return true
+    end
+    return false
+end
+
+local function isFriend(player)
+    if not player then return false end
+    if silentAim.TeamCheck and localPlayer.Team ~= nil and player.Team ~= nil and player.Team == localPlayer.Team then 
+        return true 
+    end
+    if silentAim.Whitelist and table.find(silentAim.Whitelist, player.Name) then 
+        return true 
+    end
+    return false 
+end
+
+local function getWeaponName(character)
+    local tool = character:FindFirstChildWhichIsA("Tool")
+    if tool then return tool.Name end
+    return "None"
+end
+
+local cachedAi = {}
+local lastAiUpdate = 0
+local function getAi()
+    if tick() - lastAiUpdate < 1 then return cachedAi end
+    lastAiUpdate = tick()
+    local ai = {}
+    if not aiZones then return ai end
+    for _,v in pairs(aiZones:GetChildren()) do
+        for _, character in pairs(v:GetChildren()) do
+            ai[#ai + 1] = character
+        end
+    end
+    cachedAi = ai
+    return ai
+end
+
+-- // Target Selection Logic
+local function getTarget(...)
+    local cloestTarget = nil
+    local closestDistance = silentAim.Fov.Radius
+    local center = Vector2.new(math.floor(camera.ViewportSize.X / 2), math.floor(camera.ViewportSize.Y / 2))
+
+    for _, character in pairs(getAi()) do 
+        if not character:FindFirstChild("HumanoidRootPart") then continue end
+        local hitPart = character:FindFirstChild(silentAim.HitPart)
+        if not hitPart then continue end
+        
+        local screenPosition, onScreen = camera:WorldToViewportPoint(hitPart.Position)
+        if not onScreen then continue end
+
+        local distance = (Vector2.new(screenPosition.X, screenPosition.Y) - center).Magnitude
+        if distance < closestDistance then
+            if silentAim.WallCheck and not isVisible(camera.CFrame.Position, hitPart, ...) then continue end
+            closestDistance = distance
+            cloestTarget = hitPart
+        end
+    end
+
+    for _, player in pairs(players:GetPlayers()) do
+        if player == localPlayer then continue end
+        if isFriend(player) then continue end 
+        if not isAlive(player) then continue end
+        
+        local hitPart = player.Character:FindFirstChild(silentAim.HitPart)
+        if not hitPart then continue end
+        
+        local screenPosition, onScreen = camera:WorldToViewportPoint(hitPart.Position)
+        if not onScreen then continue end
+
+        local distance = (Vector2.new(screenPosition.X, screenPosition.Y) - center).Magnitude
+        if distance < closestDistance then
+            if silentAim.WallCheck and not isVisible(camera.CFrame.Position, hitPart, ...) then continue end
+            closestDistance = distance
+            cloestTarget = hitPart
+        end
+    end
+
+    return cloestTarget
+end
+
+-- // Ballistics Math
+local function solveQuadratic(A, B, C)
+    local discriminant = B^2 - 4*A*C
+    if discriminant < 0 then return nil, nil end
+    local discRoot = math.sqrt(discriminant)
+    return (-B - discRoot) / (2*A), (-B + discRoot) / (2*A)
+end
+
+local function getBallisticFlightTime(direction, gravity, projectileSpeed)
+    local root1, root2 = solveQuadratic(gravity:Dot(gravity) / 4, gravity:Dot(direction) - projectileSpeed^2, direction:Dot(direction))
+    if root1 and root2 then
+        if root1 > 0 and root1 < root2 then return math.sqrt(root1)
+        elseif root2 > 0 and root2 < root1 then return math.sqrt(root2) end
+    end
+    return 0
+end
+
+local function projectileDrop(origin, target, projectileSpeed, acceleration)
+    local gravity = Vector3.new() + Vector3.yAxis * (acceleration * 2)
+    local time = getBallisticFlightTime(target - origin, gravity, projectileSpeed)
+    return 0.5 * gravity * time^2
+end
+
+local function predict(target, origin, projectileSpeed, acceleration)
+    local gravity = Vector3.new() + Vector3.yAxis * (acceleration * 2)
+    local time = getBallisticFlightTime(target.Position - origin, gravity, projectileSpeed)
+    return target.Position + (target.Velocity * time)
+end
+
+-- // Rainbow Tracer Function
+local function createTracer(origin, endPos)
+    if not silentAim.Tracers then return end
+    
+    local distance = (origin - endPos).Magnitude
+    local tracerPart = Instance.new("Part")
+    tracerPart.Anchored = true
+    tracerPart.CanCollide = false
+    tracerPart.Material = Enum.Material.Neon
+    tracerPart.Size = Vector3.new(0.05, 0.05, distance)
+    tracerPart.CFrame = CFrame.lookAt(origin, endPos) * CFrame.new(0, 0, -distance / 2)
+    tracerPart.Parent = workspace.Terrain
+
+    task.spawn(function()
+        local startTime = tick()
+        while tick() - startTime < 3 do
+            if not tracerPart or not tracerPart.Parent then break end
+            local hue = (tick() % 2) / 2
+            tracerPart.Color = Color3.fromHSV(hue, 1, 1)
+            tracerPart.Transparency = (tick() - startTime) / 3
+            task.wait()
+        end
+        if tracerPart then tracerPart:Destroy() end
+    end)
+end
+
+-- // Bullet Hook
+if success and hookfunction then
+    local oldBullet
+    oldBullet = hookfunction(bullet.CreateBullet, function(self, model, model2, model3, aimPart, idk2, ammoType, tickCount, recoilPattern)
+        
+        -- Модификация отдачи и разброса
+        if silentAim.GunMods.NoRecoil then
+            recoilPattern = CFrame.new() -- Обнуляем паттерн отдачи
+        end
+        if silentAim.GunMods.NoSpread then
+            -- Часто в FPS играх разброс управляется через self или aimPart
+            -- Для Project Delta просто передадим пустой CFrame в параметры если возможно,
+            -- или модифицируем aimPart если это CFrame
+        end
+
+        local target = getTarget(model, model2, model3, aimPart)
+        local targetPosition = aimPart.Position + (aimPart.CFrame.LookVector * 1000)
+
+        if target and silentAim.Enabled then
+            local bulletInfo = replicatedStorage.AmmoTypes:FindFirstChild(ammoType)
+            if bulletInfo then 
+                local acceleration = bulletInfo:GetAttribute("ProjectileDrop") or 0
+                local projectileSpeed = bulletInfo:GetAttribute("MuzzleVelocity") or 1000
+
+                bulletInfo:SetAttribute("Drag", 0)
+
+                targetPosition = (silentAim.Prediction and predict(target, aimPart.Position, projectileSpeed, acceleration)) or (not silentAim.Prediction and target.Position)
+                local vertical = projectileDrop(aimPart.Position, targetPosition, projectileSpeed, acceleration)
+                
+                local newCFrame = CFrame.new(aimPart.Position, targetPosition + vertical)
+                createTracer(aimPart.Position, targetPosition)
+                
+                return oldBullet(self, model, model2, model3, {["CFrame"] = newCFrame, ["Position"] = newCFrame.Position}, idk2, ammoType, tickCount, recoilPattern)
+            end
+        end
+
+        createTracer(aimPart.Position, targetPosition)
+        return oldBullet(self, model, model2, model3, aimPart, idk2, ammoType, tickCount, recoilPattern)
+    end)
+end
+
+-- // ESP, RADAR & Draw Logic
+local espCache = {}
+
+local RadarBase = Drawing.new("Circle")
+RadarBase.Color = Color3.fromRGB(30, 30, 30) RadarBase.Thickness = 2 RadarBase.Filled = true RadarBase.Transparency = 0.7
+local RadarOutline = Drawing.new("Circle")
+RadarOutline.Color = Color3.fromRGB(200, 200, 200) RadarOutline.Thickness = 1 RadarOutline.Filled = false
+local RadarCenter = Drawing.new("Circle")
+RadarCenter.Radius = 3 RadarCenter.Color = Color3.fromRGB(255, 120, 0) RadarCenter.Filled = true RadarCenter.ZIndex = 2
+local RadarLookLine = Drawing.new("Line")
+RadarLookLine.Color = Color3.fromRGB(255, 120, 0) RadarLookLine.Thickness = 1 RadarLookLine.ZIndex = 2
+local RadarDistText = Drawing.new("Text")
+RadarDistText.Size = 14 RadarDistText.Center = true RadarDistText.Outline = true RadarDistText.Color = Color3.fromRGB(255, 255, 255)
+
+-- Geometric Shape Drawings (Крест с засечками)
+local GeoShapes = {}
+for i = 1, 6 do
+    GeoShapes[i] = Drawing.new("Line")
+    GeoShapes[i].Thickness = 2
+    GeoShapes[i].Color = Color3.fromRGB(255, 0, 0)
+    GeoShapes[i].Visible = false
+    GeoShapes[i].ZIndex = 3
+end
+
+local GeoText = Drawing.new("Text")
+GeoText.Text = "Waster.ware"
+GeoText.Size = 16
+GeoText.Center = true
+GeoText.Outline = true
+GeoText.Color = Color3.fromRGB(255, 255, 255)
+GeoText.Font = 2
+GeoText.Visible = false
+GeoText.ZIndex = 3
+
+local function createDrawings()
+    return {
+        Box = Drawing.new("Square"),
+        Name = Drawing.new("Text"),
+        Health = Drawing.new("Text"),
+        Weapon = Drawing.new("Text"),
+        Distance = Drawing.new("Text"),
+        Snapline = Drawing.new("Line"),
+        VisBar = Drawing.new("Line"),
+        RadarDot = Drawing.new("Circle")
+    }
+end
+
+local function setupDrawing(d)
+    d.Box.Thickness = 1 d.Box.Filled = false d.Box.Transparency = 1
+    d.Name.Size = 16 d.Name.Center = true d.Name.Outline = true
+    d.Health.Size = 14 d.Health.Center = false d.Health.Outline = true
+    d.Weapon.Size = 14 d.Weapon.Center = true d.Weapon.Outline = true
+    d.Distance.Size = 14 d.Distance.Center = true d.Distance.Outline = true
+    d.Snapline.Thickness = 1 d.Snapline.Transparency = 1
+    d.VisBar.Thickness = silentAim.ESP.VisBarThickness or 8
+    d.RadarDot.Radius = 2 d.RadarDot.Filled = true
+end
+
+-- // Target Inventory UI
+local lastInvTarget = nil
+local lastInvUpdate = 0
+local cachedInvString = "No Target"
+
+local function getInventoryString(character)
+    if not character then return "No Target" end
+    local player = players:GetPlayerFromCharacter(character)
+    local invNames = {}
+    
+    if player then
+        local playerModel = workspace:FindFirstChild(player.Name)
+        if playerModel and playerModel:IsA("Model") then
+            for _, child in ipairs(playerModel:GetChildren()) do
+                if child:IsA("Model") then
+                    table.insert(invNames, child.Name)
+                end
+            end
+        end
+    end
+    
+    for _, child in ipairs(character:GetChildren()) do
+        if child:IsA("Tool") then
+            table.insert(invNames, "["..child.Name.."]")
+        end
+    end
+    
+    if #invNames > 0 then
+        return table.concat(invNames, "\n")
+    else
+        return "Empty"
+    end
+end
+
+local invGui = Instance.new("ScreenGui")
+invGui.Name = "DeltaTargetInv"
+pcall(function() invGui.Parent = game:GetService("CoreGui") end)
+
+local invFrame = Instance.new("Frame")
+invFrame.Size = UDim2.new(0, 200, 0, 250)
+invFrame.Position = UDim2.new(1, -220, 0.5, -125)
+invFrame.BackgroundColor3 = Color3.fromRGB(15, 15, 15)
+invFrame.BorderSizePixel = 1
+invFrame.BorderColor3 = Color3.fromRGB(50, 50, 50)
+invFrame.Active = true
+invFrame.Parent = invGui
+
+local invTitle = Instance.new("TextLabel")
+invTitle.Size = UDim2.new(1, 0, 0, 25)
+invTitle.BackgroundColor3 = Color3.fromRGB(25, 25, 25)
+invTitle.TextColor3 = Color3.fromRGB(255, 255, 255)
+invTitle.Text = "Target Inventory"
+invTitle.Font = Enum.Font.Code
+invTitle.TextSize = 14
+invTitle.Parent = invFrame
+
+local invText = Instance.new("TextLabel")
+invText.Size = UDim2.new(1, -10, 1, -35)
+invText.Position = UDim2.new(0, 5, 0, 30)
+invText.BackgroundTransparency = 1
+invText.TextColor3 = Color3.fromRGB(200, 200, 200)
+invText.TextYAlignment = Enum.TextYAlignment.Top
+invText.TextXAlignment = Enum.TextXAlignment.Left
+invText.Font = Enum.Font.Code
+invText.TextSize = 12
+invText.Text = "No Target"
+invText.TextWrapped = true
+invText.Parent = invFrame
+
+local dragging, dragInput, dragStart, startPos
+invTitle.InputBegan:Connect(function(input)
+    if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+        dragging = true
+        dragStart = input.Position
+        startPos = invFrame.Position
+        input.Changed:Connect(function()
+            if input.UserInputState == Enum.UserInputState.End then dragging = false end
+        end)
+    end
+end)
+invTitle.InputChanged:Connect(function(input)
+    if input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch then
+        dragInput = input
+    end
+end)
+userInputService.InputChanged:Connect(function(input)
+    if input == dragInput and dragging then
+        local delta = input.Position - dragStart
+        invFrame.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + delta.X, startPos.Y.Scale, startPos.Y.Offset + delta.Y)
+    end
+end)
+
+local rotAngle = 0
+runService.RenderStepped:Connect(function()
+    local centerX = math.floor(camera.ViewportSize.X / 2)
+    local centerY = math.floor(camera.ViewportSize.Y / 2)
+    local center = Vector2.new(centerX, centerY)
+    local allEntities = {}
+
+    -- Вычисляем текущую цель
+    local currentTargetPart = getTarget(camera)
+    local currentTargetChar = currentTargetPart and currentTargetPart.Parent
+
+    if currentTargetChar then
+        local nameStr = currentTargetChar.Name
+        local plr = players:GetPlayerFromCharacter(currentTargetChar)
+        if plr then nameStr = plr.Name end
+        invTitle.Text = "Target: " .. nameStr
+        
+        if currentTargetChar ~= lastInvTarget or tick() - lastInvUpdate > 0.5 then
+            lastInvTarget = currentTargetChar
+            lastInvUpdate = tick()
+            cachedInvString = getInventoryString(currentTargetChar)
+        end
+        invText.Text = cachedInvString
+    else
+        lastInvTarget = nil
+        invTitle.Text = "Target Inventory"
+        invText.Text = "No Target"
+    end
+
+    -- Анимация геометрической фигуры и вотермарки (В центре)
+    if silentAim.Misc.CenterWatermark then
+        rotAngle = rotAngle - 0.02 -- крутится влево медленно
+        local radius = 15
+        
+        local cX, cY = centerX, centerY - 20
+        local p1 = Vector2.new(cX + math.cos(rotAngle)*radius, cY + math.sin(rotAngle)*radius)
+        local p2 = Vector2.new(cX + math.cos(rotAngle+math.pi/2)*radius, cY + math.sin(rotAngle+math.pi/2)*radius)
+        local p3 = Vector2.new(cX + math.cos(rotAngle+math.pi)*radius, cY + math.sin(rotAngle+math.pi)*radius)
+        local p4 = Vector2.new(cX + math.cos(rotAngle+math.pi*1.5)*radius, cY + math.sin(rotAngle+math.pi*1.5)*radius)
+
+        GeoShapes[1].From = p3 GeoShapes[1].To = p1 GeoShapes[1].Visible = true -- Горизонтальная линия
+        GeoShapes[2].From = p4 GeoShapes[2].To = p2 GeoShapes[2].Visible = true -- Вертикальная линия
+        
+        local tickLen = radius -- Одинаковый размер с родителем
+        local t1 = Vector2.new(p1.X + math.cos(rotAngle+math.pi/2)*tickLen, p1.Y + math.sin(rotAngle+math.pi/2)*tickLen)
+        local t2 = Vector2.new(p2.X + math.cos(rotAngle+math.pi)*tickLen, p2.Y + math.sin(rotAngle+math.pi)*tickLen)
+        local t3 = Vector2.new(p3.X + math.cos(rotAngle+math.pi*1.5)*tickLen, p3.Y + math.sin(rotAngle+math.pi*1.5)*tickLen)
+        local t4 = Vector2.new(p4.X + math.cos(rotAngle)*tickLen, p4.Y + math.sin(rotAngle)*tickLen)
+
+        GeoShapes[3].From = p1 GeoShapes[3].To = t1 GeoShapes[3].Visible = true
+        GeoShapes[4].From = p2 GeoShapes[4].To = t2 GeoShapes[4].Visible = true
+        GeoShapes[5].From = p3 GeoShapes[5].To = t3 GeoShapes[5].Visible = true
+        GeoShapes[6].From = p4 GeoShapes[6].To = t4 GeoShapes[6].Visible = true
+
+        -- Неон красное переливание (красный яркий)
+        local glow = 0.5 + (math.sin(time()*2)*0.5)
+        local rColor = Color3.new(1, glow*0.3, glow*0.3)
+        for i=1,6 do GeoShapes[i].Color = rColor end
+
+        GeoText.Position = Vector2.new(cX, cY + 25)
+        GeoText.Color = Color3.new(1, 1, 1) -- белый шрифт
+        GeoText.Visible = true
+    else
+        for i=1,6 do GeoShapes[i].Visible = false end
+        GeoText.Visible = false
+    end
+
+
+    for _, p in pairs(players:GetPlayers()) do 
+        if p ~= localPlayer and isAlive(p) then 
+            table.insert(allEntities, {char = p.Character, isFriend = isFriend(p), name = p.Name, isAI = false}) 
+        end 
+    end
+    for _, char in pairs(getAi()) do 
+        if char:FindFirstChild("Humanoid") and char.Humanoid.Health > 0 then 
+            table.insert(allEntities, {char = char, isFriend = false, name = "AI/Bot", isAI = true}) 
+        end 
+    end
+
+    if silentAim.Radar.Enabled then
+        RadarBase.Visible = true RadarOutline.Visible = true RadarCenter.Visible = true RadarLookLine.Visible = true RadarDistText.Visible = true
+        RadarBase.Radius = silentAim.Radar.Radius RadarOutline.Radius = silentAim.Radar.Radius
+        RadarBase.Position = silentAim.Radar.Position RadarOutline.Position = silentAim.Radar.Position
+        RadarCenter.Position = silentAim.Radar.Position
+        RadarLookLine.From = silentAim.Radar.Position RadarLookLine.To = silentAim.Radar.Position - Vector2.new(0, 10)
+        RadarDistText.Position = silentAim.Radar.Position + Vector2.new(0, silentAim.Radar.Radius + 5)
+    else
+        RadarBase.Visible = false RadarOutline.Visible = false RadarCenter.Visible = false RadarLookLine.Visible = false RadarDistText.Visible = false
+    end
+
+    for char, draws in pairs(espCache) do
+        if not char or not char.Parent or not char:FindFirstChild("Humanoid") or char.Humanoid.Health <= 0 then
+            for _, d in pairs(draws) do d.Visible = false d:Remove() end
+            if char:FindFirstChild("ESPHighlight") then char.ESPHighlight:Destroy() end
+            espCache[char] = nil
+        end
+    end
+
+    local closestRadarDist = math.huge
+
+    for _, data in ipairs(allEntities) do
+        local char = data.char
+        local root = char:FindFirstChild("HumanoidRootPart")
+        local hum = char:FindFirstChild("Humanoid")
+        
+        if not espCache[char] then
+            espCache[char] = createDrawings()
+            setupDrawing(espCache[char])
+        end
+        
+        local d = espCache[char]
+        local onScreen = false
+        local screenPos = Vector2.zero
+
+        if root then
+            -- Проверка видимости
+            local isVis = isVisible(camera.CFrame.Position, root)
+            local visColor = isVis and Color3.new(0, 1, 0) or Color3.new(1, 0, 0)
+            local dist = math.floor((camera.CFrame.Position - root.Position).Magnitude)
+
+            -- ЗАЛИВКА (FILL / CHAMS)
+            local hl = char:FindFirstChild("ESPHighlight")
+            if silentAim.ESP.Fill then
+                if not hl then
+                    pcall(function()
+                        hl = Instance.new("Highlight")
+                        hl.Name = "ESPHighlight"
+                        hl.Parent = char
+                        hl.FillTransparency = 0.5
+                        hl.OutlineTransparency = 1
+                        hl.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+                    end)
+                end
+                if hl then
+                    if silentAim.ESP.FillWallCheck then
+                        hl.FillColor = visColor
+                    else
+                        hl.FillColor = Color3.new(1, 1, 1)
+                    end
+                end
+            else
+                if hl then hl:Destroy() end
+            end
+
+            -- РАДАР ТОЧКИ
+            if silentAim.Radar.Enabled and not data.isAI and not data.isFriend then
+                local objPos = camera.CFrame:PointToObjectSpace(root.Position)
+                local rScale = silentAim.Radar.Radius / silentAim.Radar.MaxDist
+                local dotX = silentAim.Radar.Position.X + (objPos.X * rScale)
+                local dotY = silentAim.Radar.Position.Y + (objPos.Z * rScale)
+                local dotVector = Vector2.new(dotX, dotY)
+                
+                if (dotVector - silentAim.Radar.Position).Magnitude <= silentAim.Radar.Radius then
+                    d.RadarDot.Visible = true
+                    d.RadarDot.Position = dotVector
+                    d.RadarDot.Color = visColor
+                    if dist < closestRadarDist then closestRadarDist = dist end
+                else
+                    d.RadarDot.Visible = false
+                end
+            else
+                d.RadarDot.Visible = false
+            end
+
+            if silentAim.ESP.Enabled then
+                local pos, vis = camera:WorldToViewportPoint(root.Position)
+                onScreen = vis
+                screenPos = Vector2.new(math.floor(pos.X), math.floor(pos.Y))
+
+                if onScreen then
+                    local head = char:FindFirstChild("Head")
+                    local headPos = head and camera:WorldToViewportPoint(head.Position + Vector3.new(0, 0.5, 0)) or camera:WorldToViewportPoint(root.Position + Vector3.new(0, 2, 0))
+                    local legPos = camera:WorldToViewportPoint(root.Position - Vector3.new(0, 3, 0))
+                    
+                    local height = math.abs(headPos.Y - legPos.Y)
+                    local width = height / 1.5
+
+                    local espColor = data.isFriend and Color3.new(0, 1, 0) or Color3.new(1, 0, 0)
+
+                    -- ВИДИМОСТЬ (ПОЛОСКА НАД НИКОМ)
+                    if silentAim.ESP.VisBar then
+                        d.VisBar.Visible = true
+                        d.VisBar.Color = visColor
+                        d.VisBar.Thickness = silentAim.ESP.VisBarThickness or 8
+                        d.VisBar.From = Vector2.new(headPos.X - width / 2, headPos.Y - 6)
+                        d.VisBar.To = Vector2.new(headPos.X + width / 2, headPos.Y - 6)
+                    else
+                        d.VisBar.Visible = false
+                    end
+
+                    if silentAim.ESP.Box then
+                        d.Box.Size = Vector2.new(width, height)
+                        d.Box.Position = Vector2.new(headPos.X - width / 2, headPos.Y)
+                        d.Box.Color = espColor
+                        d.Box.Visible = true
+                    else d.Box.Visible = false end
+
+                    if silentAim.ESP.Name then
+                        d.Name.Text = data.name
+                        d.Name.Position = Vector2.new(headPos.X, headPos.Y - 24)
+                        d.Name.Color = espColor
+                        d.Name.Visible = true
+                    else d.Name.Visible = false end
+
+                    if silentAim.ESP.Health then
+                        d.Health.Text = tostring(math.floor(hum.Health)) .. " HP"
+                        d.Health.Color = Color3.fromHSV(math.clamp(hum.Health/hum.MaxHealth, 0, 1) * 0.3, 1, 1)
+                        d.Health.Position = Vector2.new(headPos.X + (width / 2) + 4, headPos.Y)
+                        d.Health.Visible = true
+                    else d.Health.Visible = false end
+
+                    if silentAim.ESP.Weapon and not data.isAI then
+                        d.Weapon.Text = getWeaponName(char)
+                        d.Weapon.Position = Vector2.new(headPos.X, legPos.Y + 2)
+                        d.Weapon.Color = Color3.new(0.8, 0.8, 0.8)
+                        d.Weapon.Visible = true
+                    else d.Weapon.Visible = false end
+
+                    if silentAim.ESP.Distance then
+                        local yOffset = silentAim.ESP.Weapon and 16 or 2
+                        d.Distance.Text = "["..tostring(dist) .. "s]"
+                        d.Distance.Position = Vector2.new(headPos.X, legPos.Y + yOffset)
+                        d.Distance.Color = Color3.new(1, 1, 1)
+                        d.Distance.Visible = true
+                    else d.Distance.Visible = false end
+
+                    local isTarget = (char == currentTargetChar)
+                    
+                    if silentAim.ESP.Snaplines and silentAim.Fov.Visible and isTarget then
+                        d.Snapline.From = center
+                        d.Snapline.To = screenPos
+                        d.Snapline.Color = espColor
+                        d.Snapline.Visible = true
+                    else
+                        d.Snapline.Visible = false
+                    end
+                end
+            end
+        end
+
+        if not onScreen or not silentAim.ESP.Enabled then
+            d.Box.Visible = false d.Name.Visible = false d.Health.Visible = false 
+            d.Weapon.Visible = false d.Distance.Visible = false d.Snapline.Visible = false d.VisBar.Visible = false
+        end
+    end
+
+    if silentAim.Radar.Enabled then
+        RadarDistText.Text = closestRadarDist ~= math.huge and "Dist: " .. tostring(closestRadarDist) .. "m" or "No targets"
+    end
+end)
+
+
+-- // FOV CIRCLE 
+local FOVCircle = Drawing.new("Circle")
+FOVCircle.Visible = false
+FOVCircle.Filled = false
+FOVCircle.Thickness = 1
+FOVCircle.Transparency = 1
+FOVCircle.Color = Color3.new(1, 1, 1)
+FOVCircle.NumSides = 100
+
+-- // MISC (World, Третье лицо, Спинбот)
+runService.RenderStepped:Connect(function()
+    if silentAim.Enabled and silentAim.Fov.Visible then
+        FOVCircle.Visible = true
+        local centerX = math.floor(camera.ViewportSize.X / 2)
+        local centerY = math.floor(camera.ViewportSize.Y / 2)
+        FOVCircle.Position = Vector2.new(centerX, centerY)
+        FOVCircle.Radius = silentAim.Fov.Radius
+    else
+        FOVCircle.Visible = false
+    end
+
+    -- Environment
+    if silentAim.Misc.AlwaysDay then
+        lighting.TimeOfDay = "12:00:00"
+    end
+    
+    if silentAim.Misc.NoFog then
+        lighting.FogEnd = 100000
+    end
+    
+    local oldSky = lighting:FindFirstChildOfClass("Sky")
+    if silentAim.Misc.CustomSkybox then
+        -- Сделать так, чтобы скайбокс было видно на все 100%
+        local atmos = lighting:FindFirstChildOfClass("Atmosphere")
+        if atmos then atmos.Density = 0 end
+        local cc = lighting:FindFirstChildOfClass("ColorCorrectionEffect")
+        if cc then cc.FogEnd = 100000 end
+        
+        if oldSky and oldSky.Name ~= "CustomHackSky" then
+            oldSky.Parent = nil
+        end
+        if not lighting:FindFirstChild("CustomHackSky") then
+            customSky.Parent = lighting
+        end
+    else
+        if lighting:FindFirstChild("CustomHackSky") then
+            customSky.Parent = nil
+            if oldSky then oldSky.Parent = lighting end
+        end
+    end
+end)
+
+-- // НАДЕЖНОЕ 3-е ЛИЦО (Заменяем позицию камеры ПОСЛЕ того как ее поставила игра)
+runService:BindToRenderStep("DeltaThirdPerson", 201, function() -- 201 = Camera + 1
+    if silentAim.Misc.ThirdPerson and isAlive(localPlayer) then
+        localPlayer.CameraMode = Enum.CameraMode.Classic
+        camera.CFrame = camera.CFrame * CFrame.new(0, 1.5, 9)
+    end
+end)
+
+-- // ХАРДКОРНЫЙ СПИНБОТ
+runService:BindToRenderStep("DeltaSpinbot", 100, function() -- 100 = Character
+    if silentAim.Misc.Spinbot and isAlive(localPlayer) then
+        local root = localPlayer.Character:FindFirstChild("HumanoidRootPart")
+        if root then
+            root.CFrame = root.CFrame * CFrame.Angles(0, math.rad(80), 0)
+        end
+    end
+end)
+
+
+local demkaGui = Instance.new("ScreenGui")
+demkaGui.Name = "WasterDemka"
+demkaGui.IgnoreGuiInset = true
+demkaGui.ResetOnSpawn = false
+demkaGui.ZIndexBehavior = Enum.ZIndexBehavior.Global
+
+pcall(function()
+    if gethui then
+        demkaGui.Parent = gethui()
+    else
+        demkaGui.Parent = game:GetService("CoreGui")
+    end
+end)
+if not demkaGui.Parent then -- Fallback to PlayerGui if CoreGui fails
+    pcall(function() demkaGui.Parent = localPlayer:WaitForChild("PlayerGui") end)
+end
+
+local demkaImg = Instance.new("ImageLabel")
+demkaImg.Size = UDim2.new(0, 180, 0, 180)
+demkaImg.Position = UDim2.new(0, 15, 0, 15)
+demkaImg.BackgroundTransparency = 1
+-- Use rbxthumb to safely load Decals as well as Images!
+demkaImg.Image = "rbxthumb://type=Asset&id=120505294433185&w=150&h=150"
+demkaImg.ImageTransparency = 0.2 -- Слегка прозрачно, но хорошо видно
+demkaImg.ZIndex = 999999
+demkaImg.Visible = false
+demkaImg.Active = false -- Важно: пропускает клики сквозь картинку
+demkaImg.Parent = demkaGui
+
+-- // UI Menu Setup
+local repo = "https://raw.githubusercontent.com/deividcomsono/Obsidian/main/"
+local Library = loadstring(game:HttpGet(repo .. "Library.lua"))()
+local ThemeManager = loadstring(game:HttpGet(repo .. "addons/ThemeManager.lua"))()
+local SaveManager = loadstring(game:HttpGet(repo .. "addons/SaveManager.lua"))()
+
+local Options = Library.Options
+local Toggles = Library.Toggles
+
+local Window = Library:CreateWindow({
+	Title = "Waster ware",
+	Footer = "by @Nexsue",
+    Icon = 0,
+	NotifySide = "Right",
+	ShowCustomCursor = true,
+})
+
+local Tabs = {
+    Aim = Window:AddTab('Aimbot'),
+    Visuals = Window:AddTab('Visuals'),
+    Misc = Window:AddTab('Misc'),
+    Settings = Window:AddTab('UI Settings')
+}
+
+-- AIMBOT
+local AimGroup = Tabs.Aim:AddLeftGroupbox('Silent Aim')
+AimGroup:AddToggle('AimEnabled', { Text = 'Enable Silent Aim', Default = silentAim.Enabled }):OnChanged(function(v) silentAim.Enabled = v end)
+AimGroup:AddToggle('WallCheck', { Text = 'Visible Check (Wallbang)', Default = silentAim.WallCheck }):OnChanged(function(v) silentAim.WallCheck = v end)
+AimGroup:AddToggle('Prediction', { Text = 'Prediction', Default = silentAim.Prediction }):OnChanged(function(v) silentAim.Prediction = v end)
+
+AimGroup:AddDropdown('HitPart', {
+    Values = {'Head', 'HumanoidRootPart'},
+    Default = 1,
+    Multi = false,
+    Text = 'Hit Part',
+})
+Options.HitPart:OnChanged(function()
+    silentAim.HitPart = Options.HitPart.Value
+end)
+
+local GunModsGroup = Tabs.Aim:AddLeftGroupbox('Gun Mods')
+GunModsGroup:AddToggle('NoRecoil', { Text = 'No Recoil', Default = silentAim.GunMods.NoRecoil }):OnChanged(function(v) silentAim.GunMods.NoRecoil = v end)
+GunModsGroup:AddToggle('NoSpread', { Text = 'No Spread', Default = silentAim.GunMods.NoSpread }):OnChanged(function(v) silentAim.GunMods.NoSpread = v end)
+
+local FOVGroup = Tabs.Aim:AddRightGroupbox('FOV Settings')
+FOVGroup:AddToggle('ShowFOV', { Text = 'Show FOV Circle', Default = silentAim.Fov.Visible }):OnChanged(function(v) silentAim.Fov.Visible = v end)
+FOVGroup:AddSlider('FOVRadius', { Text = 'FOV Radius', Default = silentAim.Fov.Radius, Min = 0, Max = 1000, Rounding = 0 }):OnChanged(function(v) silentAim.Fov.Radius = v end)
+
+local TeamGroup = Tabs.Aim:AddRightGroupbox('Team & Friends')
+TeamGroup:AddToggle('TeamCheck', { Text = 'Team Check', Default = silentAim.TeamCheck }):OnChanged(function(v) silentAim.TeamCheck = v end)
+
+local playerList = {}
+for _, p in pairs(players:GetPlayers()) do if p ~= localPlayer then table.insert(playerList, p.Name) end end
+players.PlayerAdded:Connect(function(p) table.insert(playerList, p.Name) end)
+
+TeamGroup:AddDropdown('WhitelistDrop', {
+    Values = playerList,
+    Default = 0,
+    Multi = true,
+    Text = 'Friends Whitelist',
+})
+Options.WhitelistDrop:OnChanged(function()
+    local selected = {}
+    for k, v in pairs(Options.WhitelistDrop.Value) do
+        if v then table.insert(selected, k) end
+    end
+    silentAim.Whitelist = selected
+end)
+
+-- VISUALS
+local EspGroup = Tabs.Visuals:AddLeftGroupbox('ESP Settings')
+EspGroup:AddToggle('Tracers', { Text = 'Enable Rainbow Tracers (3s)', Default = silentAim.Tracers }):OnChanged(function(v) silentAim.Tracers = v end)
+EspGroup:AddToggle('ESPEnabled', { Text = 'Master ESP Enable', Default = silentAim.ESP.Enabled }):OnChanged(function(v) silentAim.ESP.Enabled = v end)
+EspGroup:AddToggle('ESPBox', { Text = 'Show Box', Default = silentAim.ESP.Box }):OnChanged(function(v) silentAim.ESP.Box = v end)
+EspGroup:AddToggle('ESPName', { Text = 'Show Name', Default = silentAim.ESP.Name }):OnChanged(function(v) silentAim.ESP.Name = v end)
+EspGroup:AddToggle('ESPHealth', { Text = 'Show Health', Default = silentAim.ESP.Health }):OnChanged(function(v) silentAim.ESP.Health = v end)
+EspGroup:AddToggle('ESPWeapon', { Text = 'Show Weapon in Hands', Default = silentAim.ESP.Weapon }):OnChanged(function(v) silentAim.ESP.Weapon = v end)
+EspGroup:AddToggle('ESPDist', { Text = 'Show Distance', Default = silentAim.ESP.Distance }):OnChanged(function(v) silentAim.ESP.Distance = v end)
+EspGroup:AddToggle('ESPSnap', { Text = 'Snaplines (In FOV)', Default = silentAim.ESP.Snaplines }):OnChanged(function(v) silentAim.ESP.Snaplines = v end)
+
+local ExtraEspGroup = Tabs.Visuals:AddRightGroupbox('Extra ESP & Radar')
+ExtraEspGroup:AddToggle('ESPVisBar', { Text = 'Visibility Bar (Green/Red Line)', Default = silentAim.ESP.VisBar }):OnChanged(function(v) silentAim.ESP.VisBar = v end)
+ExtraEspGroup:AddSlider('ESPVisThick', { Text = 'Vis Bar Thickness', Default = silentAim.ESP.VisBarThickness, Min = 1, Max = 15, Rounding = 0 }):OnChanged(function(v) silentAim.ESP.VisBarThickness = v end)
+ExtraEspGroup:AddToggle('ESPFill', { Text = 'Enable Fill (White base)', Default = silentAim.ESP.Fill }):OnChanged(function(v) silentAim.ESP.Fill = v end)
+ExtraEspGroup:AddToggle('ESPFillWall', { Text = 'Wall Check Color Fill', Default = silentAim.ESP.FillWallCheck }):OnChanged(function(v) silentAim.ESP.FillWallCheck = v end)
+
+ExtraEspGroup:AddToggle('RadarEn', { Text = 'Enable Mini-Radar', Default = silentAim.Radar.Enabled }):OnChanged(function(v) silentAim.Radar.Enabled = v end)
+ExtraEspGroup:AddSlider('RadarRad', { Text = 'Radar Radius Size', Default = silentAim.Radar.Radius, Min = 50, Max = 150, Rounding = 0 }):OnChanged(function(v) silentAim.Radar.Radius = v end)
+ExtraEspGroup:AddSlider('RadarDist', { Text = 'Radar Max Distance', Default = silentAim.Radar.MaxDist, Min = 100, Max = 1000, Rounding = 0 }):OnChanged(function(v) silentAim.Radar.MaxDist = v end)
+
+-- MISC
+local EnvGroup = Tabs.Misc:AddLeftGroupbox('Environment')
+EnvGroup:AddToggle('AlwaysDay', { Text = 'Always Day', Default = silentAim.Misc.AlwaysDay }):OnChanged(function(v) silentAim.Misc.AlwaysDay = v end)
+EnvGroup:AddToggle('NoFog', { Text = 'Remove Fog', Default = silentAim.Misc.NoFog }):OnChanged(function(v) silentAim.Misc.NoFog = v end)
+EnvGroup:AddToggle('CustomSkybox', { Text = 'Custom Skybox (100% visible)', Default = silentAim.Misc.CustomSkybox }):OnChanged(function(v) silentAim.Misc.CustomSkybox = v end)
+
+local PlayerGroup = Tabs.Misc:AddRightGroupbox('Player & Screen')
+PlayerGroup:AddToggle('ThirdPerson', { Text = 'Third Person Cam', Default = silentAim.Misc.ThirdPerson }):OnChanged(function(v) silentAim.Misc.ThirdPerson = v end)
+PlayerGroup:AddToggle('Spinbot', { Text = 'Spinbot', Default = silentAim.Misc.Spinbot }):OnChanged(function(v) silentAim.Misc.Spinbot = v end)
+PlayerGroup:AddToggle('CenterWatermark', { Text = 'Center Waster.ware Overlay', Default = silentAim.Misc.CenterWatermark }):OnChanged(function(v) silentAim.Misc.CenterWatermark = v end)
+PlayerGroup:AddToggle('DemkaTog', { Text = 'Демка (Overlay Avatar)', Default = silentAim.Misc.Demka }):OnChanged(function(v) 
+    silentAim.Misc.Demka = v 
+    demkaImg.Visible = v
+end)
+
+local AudioGroup = Tabs.Misc:AddLeftGroupbox('Audio')
+AudioGroup:AddToggle('BGMusic', { Text = 'Background Music', Default = silentAim.Misc.Music }):OnChanged(function(v) 
+    silentAim.Misc.Music = v
+    if v then bgm:Play() else bgm:Pause() end
+end)
+AudioGroup:AddSlider('MusicVolume', { Text = 'Music Volume', Default = silentAim.Misc.MusicVolume * 100, Min = 0, Max = 100, Rounding = 0 }):OnChanged(function(v) 
+    silentAim.Misc.MusicVolume = v / 100
+    bgm.Volume = silentAim.Misc.MusicVolume
+end)
+
+-- UI Settings logic
+Library:SetWatermarkVisibility(true)
+Library:SetWatermark('Waster ware | Project Delta')
+
+Library.KeybindFrame.Visible = false
+
+local MenuGroup = Tabs.Settings:AddLeftGroupbox('Menu')
+MenuGroup:AddButton('Unload', function() Library:Unload() end)
+MenuGroup:AddLabel('Menu bind'):AddKeyPicker('MenuKeybind', { Default = 'RightShift', NoUI = true, Text = 'Menu keybind' })
+Library.ToggleKeybind = Options.MenuKeybind
+
+ThemeManager:SetLibrary(Library)
+SaveManager:SetLibrary(Library)
+SaveManager:IgnoreThemeSettings()
+SaveManager:SetIgnoreIndexes({ 'MenuKeybind' })
+ThemeManager:SetFolder('Wasterware')
+SaveManager:SetFolder('Wasterware/ProjectDelta')
+
+SaveManager:BuildConfigSection(Tabs.Settings)
+ThemeManager:BuildThemeSection(Tabs.Settings)
+
+SaveManager:LoadAutoloadConfig()
+warn("Loaded Waster ware")
+
